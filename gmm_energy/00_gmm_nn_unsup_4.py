@@ -36,10 +36,10 @@ class Config:
     roi_h: int = 4960
 
     intensity_threshold: int = 0
-    closing_kernel_size: int = 5    # 5 pixels 9600 dpi: 0.0005208333333333333 mm
+    closing_kernel_size: int = 1    # 5 pixels 9600 dpi: 0.0005208333333333333 mm
 
     min_area: float = 20.0   # 20 pixels
-    max_area: float = 4000.0    # 100000 pixels
+    max_area: float = 10000.0    # 100000 pixels
 
     n_clusters: int = 8
     random_state: int = 42
@@ -65,6 +65,12 @@ class Config:
     visual_roi_x0: int = 700
     visual_roi_y0: int = 1400
     visual_roi_size: int = 700
+
+    # Physical calibration (Paul et al. 2012 depth/energy; 9600 dpi scanner)
+    um_per_px: float = 25400.0 / 9600.0  # ≈ 2.6458 µm/px
+    max_theoretical_depth_um: float = 15.0  # R_max after etching (µm)
+    bg_mode_intensity: float | None = None  # None → per-image greyscale mode
+    energy_conversion_factor: float = 0.08  # MeV/µm (provisional linear map)
 
     @property
     def macro_summary(self) -> Path:
@@ -240,9 +246,13 @@ def resolve_ws_clusters(meta, labels, cfg: Config, ws_clusters=None):
     return mean_area[mean_area >= cfg.ws_min_area].index.astype(int).tolist()
 
 
-def apply_watershed_pass(image_registry, meta, labels, gmm, scaler, cfg: Config, ws_clusters=None):
+def apply_watershed_pass(
+    image_registry, meta, labels, gmm, scaler, cfg: Config, ws_clusters=None, return_contours=False
+):
     ws_clusters = resolve_ws_clusters(meta, labels, cfg, ws_clusters)
     new_rows = []
+    new_contours = []
+    contour_rois = []
     n_parents_split = 0
     n_new_fragments = 0
 
@@ -264,10 +274,16 @@ def apply_watershed_pass(image_registry, meta, labels, gmm, scaler, cfg: Config,
                 if len(frags) > 1:
                     n_parents_split += 1
                     n_new_fragments += len(frags)
-                    for fc in frags:
-                        new_rows.append(meta_row_from_contour(img_name, roi, fc))
+                    for frag in frags:
+                        new_rows.append(meta_row_from_contour(img_name, roi, frag))
+                        if return_contours:
+                            new_contours.append(frag)
+                            contour_rois.append((img_name, roi))
                     continue
             new_rows.append(meta.iloc[gi].to_dict())
+            if return_contours:
+                new_contours.append(cnt)
+                contour_rois.append((img_name, roi))
 
     meta_ws = pd.DataFrame(new_rows).reset_index(drop=True)
     X_ws = meta_ws[["area", "perimeter", "circularity", "aspect_ratio"]].to_numpy(dtype=np.float64)
@@ -279,7 +295,68 @@ def apply_watershed_pass(image_registry, meta, labels, gmm, scaler, cfg: Config,
         "n_before": len(meta),
         "n_after": len(meta_ws),
     }
+    if return_contours:
+        return meta_ws, X_ws, labels_ws, stats, new_contours, contour_rois
     return meta_ws, X_ws, labels_ws, stats
+
+
+def run_detection_pipeline(cfg: Config | None = None):
+    """
+    Full GMM detection: extract → fit → watershed → artifact filter.
+    Returns dict with meta, contours, models for downstream autoTRAK energy.
+    """
+    cfg = cfg or CFG
+    cfg.output_dir.mkdir(parents=True, exist_ok=True)
+
+    image_paths = sorted(cfg.data_dir.glob(cfg.image_glob))
+    if not image_paths:
+        raise FileNotFoundError(f"No files matching {cfg.image_glob} in {cfg.data_dir}")
+
+    extracted = extract_dataset(image_paths, cfg)
+    if extracted[0] is None:
+        raise RuntimeError("CRITICAL ZERO COUNT: The signal is completely empty.")
+    X, meta, image_registry, _ = extracted
+
+    scaler = StandardScaler()
+    X_scaled = scaler.fit_transform(X)
+    gmm = GaussianMixture(
+        n_components=cfg.n_clusters, covariance_type="full", random_state=cfg.random_state
+    )
+    gmm.fit(X_scaled)
+    labels = gmm.predict(X_scaled)
+
+    meta_gmm = meta.copy()
+    meta_gmm["cluster"] = labels
+
+    ws_clusters = cfg.ws_clusters if cfg.ws_clusters else None
+    meta_ws, X_ws, labels_ws, ws_stats, contours_ws, contour_rois = apply_watershed_pass(
+        image_registry, meta_gmm, labels, gmm, scaler, cfg, ws_clusters, return_contours=True
+    )
+    meta_ws = meta_ws.copy()
+    meta_ws["cluster"] = labels_ws
+    meta_ws["saliency"] = meta_ws["area"] * meta_ws["max_intensity"]
+    _, suggested = suggest_artifact_clusters(meta_ws, cfg.artifact_saliency_ratio)
+    artifact_clusters = (
+        cfg.artifact_clusters if cfg.artifact_clusters is not None else suggested
+    )
+    meta_ws["is_track"] = ~meta_ws["cluster"].isin(artifact_clusters)
+
+    return {
+        "cfg": cfg,
+        "X": X,
+        "X_ws": X_ws,
+        "meta_gmm": meta_gmm,
+        "meta_ws": meta_ws,
+        "labels": labels,
+        "labels_ws": labels_ws,
+        "gmm": gmm,
+        "scaler": scaler,
+        "image_registry": image_registry,
+        "contours_ws": contours_ws,
+        "contour_rois": contour_rois,
+        "artifact_clusters": artifact_clusters,
+        "ws_stats": ws_stats,
+    }
 
 
 def compare_watershed_methods(roi, contours, labels_for_contours, cfg: Config, ws_clusters):

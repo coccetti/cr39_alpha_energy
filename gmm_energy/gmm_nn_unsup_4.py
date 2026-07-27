@@ -36,10 +36,10 @@ class Config:
     roi_h: int = 4960
 
     intensity_threshold: int = 0
-    closing_kernel_size: int = 1    # 5 pixels 9600 dpi: 0.0005208333333333333 mm
+    closing_kernel_size: int = 5    # 5 pixels 9600 dpi: 0.0005208333333333333 mm
 
     min_area: float = 20.0   # 20 pixels
-    max_area: float = 10000.0
+    max_area: float = 4000.0    # 100000 pixels
 
     n_clusters: int = 8
     random_state: int = 42

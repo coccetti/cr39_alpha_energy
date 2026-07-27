@@ -1,3 +1,24 @@
+# Data
+**/data/
+**data/
+data/
+data*/
+
+# Results
+**results/
+**outputs/
+
+# Plots
+**/plots/
+**/img/
+
+# Manuals and Papers
+**manuals/
+**papers/
+
+# Mac specific files
+**/.DS_Store
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
